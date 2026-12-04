@@ -46,6 +46,9 @@ td.r{text-align:right;white-space:nowrap}
 .paid.on{background:var(--g);color:#fff}
 .muted{color:var(--sub);font-size:14px}
 .big{font-size:18px;font-weight:bold}
+.vt{display:flex;gap:8px;margin-bottom:12px;position:sticky;top:62px;z-index:4}
+.vt button{flex:1;background:#fff;border:1px solid var(--line);font-weight:bold}
+.vt button.on{background:var(--gd);color:#fff;border-color:var(--gd)}
 .closed{background:#fff3f3;color:var(--red);padding:10px;border-radius:8px;text-align:center;margin-bottom:12px}
 .toast{position:fixed;left:50%;bottom:100px;transform:translateX(-50%);background:rgba(0,0,0,.8);color:#fff;padding:10px 18px;border-radius:20px;display:none;z-index:30}
 pre{white-space:pre-wrap;background:var(--bg);padding:10px;border-radius:8px;font-size:14px;margin:0}
@@ -67,7 +70,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const params = new URLSearchParams(location.search);
 const GID = params.get('g');
-let CATS = [], MENU = null, GROUP = null, curCat = null, pick = null, timer = null;
+let VIEW = 'menu', CATS = [], MENU = null, GROUP = null, curCat = null, pick = null, timer = null;
 let myName = localStorage.getItem('drinkName') || '';
 let myOids = JSON.parse(localStorage.getItem('drinkOids') || '[]');
 
@@ -90,8 +93,15 @@ function fmtTime(v) {
 /* ================= 開團頁 ================= */
 async function pageCreate() {
   $('subtitle').textContent = '選一家店，開一個團';
+  const cachedShops = JSON.parse(localStorage.getItem('shops') || 'null');
+  if (cachedShops) drawCreate(cachedShops);
+  else $('app').innerHTML = '<div class="card muted" style="text-align:center">載入中…</div>';
   const shops = await get({ action: 'shops' });
-  if (shops.error) return $('app').innerHTML = `<div class="card">讀取失敗：${esc(shops.error)}</div>`;
+  if (!shops.error) { localStorage.setItem('shops', JSON.stringify(shops)); if (!cachedShops || JSON.stringify(shops) !== JSON.stringify(cachedShops)) drawCreate(shops); return; }
+  if (!cachedShops) return $('app').innerHTML = `<div class="card">讀取失敗：${esc(shops.error)}</div>`;
+}
+function drawCreate(shops) {
+  const keep = $('owner') ? { shop: $('shop').value, owner: $('owner').value, dl: $('deadline').value } : null;
   const now = new Date(Date.now() + 30*60000);
   const pad = n => String(n).padStart(2,'0');
   const def = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
@@ -106,6 +116,7 @@ async function pageCreate() {
       <div style="height:14px"></div>
       <button class="btn" id="go" onclick="doCreate()">開團</button>
     </div>`;
+  if (keep) { $('shop').value = keep.shop; $('owner').value = keep.owner; $('deadline').value = keep.dl; }
 }
 async function doCreate() {
   const owner = $('owner').value.trim();
@@ -116,23 +127,42 @@ async function doCreate() {
   const r = await post({ action: 'createGroup', shop: $('shop').value, owner, deadline: $('deadline').value || '' });
   if (r.error) { toast(r.error); $('go').disabled = false; $('go').textContent = '開團'; return; }
   localStorage.setItem('owner_' + r.id, '1');
-  location.href = location.pathname + '?g=' + r.id;
+  location.href = location.pathname + '?g=' + r.id + '&s=' + encodeURIComponent($('shop').value);
 }
 
 /* ================= 點餐頁 ================= */
 async function pageGroup() {
-  const g = await get({ action: 'group', id: GID });
+  const shop = params.get('s');
+  const cached = shop && JSON.parse(localStorage.getItem('menu_' + shop) || 'null');
+  const gP = get({ action: 'group', id: GID });                 // 團資料、菜單同時抓
+  const mP = shop ? get({ action: 'menu', shop }) : null;
+  if (cached) {                                                  // 有快取：菜單立刻顯示
+    MENU = cached;
+    GROUP = { id: GID, shop, owner: '…', deadline: '', status: '開團中', orders: [] };
+    $('title').textContent = '🧋 ' + shop;
+    renderGroup();
+    $('subtitle').textContent = '同步訂單中…';
+  } else {
+    $('app').innerHTML = '<div class="card muted" style="text-align:center">🧋 菜單載入中…</div>';
+  }
+  const g = await gP;
   if (g.error) return $('app').innerHTML = `<div class="card">${esc(g.error)}<br><br><a href="${location.pathname}">回首頁開新團</a></div>`;
   GROUP = g;
-  MENU = await get({ action: 'menu', shop: g.shop });
-  if (MENU.error) return $('app').innerHTML = `<div class="card">${esc(MENU.error)}</div>`;
+  const m = mP ? await mP : await get({ action: 'menu', shop: g.shop });
+  if (!m.error) { MENU = m; try { localStorage.setItem('menu_' + g.shop, JSON.stringify(m)); } catch (e) {} }
+  else if (!MENU) return $('app').innerHTML = `<div class="card">${esc(m.error)}</div>`;
   $('title').textContent = '🧋 ' + g.shop;
-  renderGroup();
+  if ($('sheet').style.display !== 'block') renderGroup(); else { renderHeader(); renderOrders(); }
   timer = setInterval(refresh, 15000);
 }
 async function refresh() {
   const g = await get({ action: 'group', id: GID });
-  if (!g.error) { GROUP = g; renderOrders(); renderHeader(); }
+  if (g.error) return;
+  const wasOpen = GROUP.status === '開團中';
+  GROUP = g; renderHeader();
+  if (wasOpen && g.status !== '開團中') return renderGroup();
+  renderOrders();
+  const b = $('vtOrders'); if (b) b.textContent = `📋 訂單（${g.orders.reduce((a, o) => a + o.qty, 0)} 杯）`;
 }
 function isOwner() { return localStorage.getItem('owner_' + GID) === '1'; }
 function renderHeader() {
@@ -143,13 +173,17 @@ function renderGroup() {
   const cats = CATS = [...new Set(MENU.items.map(i => i.cat || '其他'))];
   if (!curCat) curCat = cats[0];
   const open = GROUP.status === '開團中';
+  if (!open) VIEW = 'orders';
+  const cups = GROUP.orders.reduce((a, o) => a + o.qty, 0);
   $('app').innerHTML = `
     ${open ? '' : '<div class="closed">這團已截止，無法再點餐</div>'}
+    <div class="vt">${open ? `<button class="${VIEW==='menu'?'on':''}" onclick="VIEW='menu';renderGroup();scrollTo(0,0)">🧋 點餐</button>` : ''}
+      <button class="${VIEW==='orders'?'on':''}" id="vtOrders" onclick="VIEW='orders';renderGroup();scrollTo(0,0)">📋 訂單（${cups} 杯）</button></div>
     <div class="card">
       <label style="margin-top:0">你的名字</label>
       <input id="me" value="${esc(myName)}" placeholder="點餐前先輸入名字" onchange="myName=this.value.trim();localStorage.setItem('drinkName',myName)">
     </div>
-    ${open ? `<div class="card">
+    ${open && VIEW === 'menu' ? `<div class="card">
       <div class="tabs">${cats.map(c => `<button class="${c===curCat?'on':''}" onclick="curCat=CATS[${cats.indexOf(c)}];renderGroup()">${esc(c)}</button>`).join('')}</div>
       ${MENU.items.length ? '' : '<div class="muted">這家店還沒有建立菜單</div>'}
       ${MENU.items.map((it, i) => (it.cat || '其他') !== curCat ? '' : `
@@ -158,7 +192,7 @@ function renderGroup() {
           <div class="p">${MENU.shop.sizes.map(s => it.price[s] ? `${s} $${it.price[s]}` : '').filter(Boolean).join('　')}</div>
         </div>`).join('')}
     </div>` : ''}
-    <div id="orders"></div>`;
+    ${VIEW === 'orders' ? '<div id="orders"></div>' : ''}`;
   renderOrders();
   $('bar') || document.body.insertAdjacentHTML('beforeend', `<div class="bar" id="bar">
       <button class="btn2" onclick="shareLink()">📤 邀請朋友</button>
@@ -206,7 +240,7 @@ async function addOrder() {
     sugar: pick.sugar, ice: pick.ice, toppings: pick.tops, qty: pick.qty, note: pick.note || '' });
   if (r.error) { toast(r.error); $('add').disabled = false; return drawSheet(); }
   myOids.push(r.oid); localStorage.setItem('drinkOids', JSON.stringify(myOids));
-  closeSheet(); toast('已加入 ✔'); refresh();
+  closeSheet(); toast('已加入 ✔，可到「訂單」查看'); refresh();
 }
 async function delOrder(oid) {
   if (!confirmDel(oid)) return;
@@ -241,7 +275,7 @@ function renderOrders() {
   $('orders') && ($('orders').innerHTML = `
     <div class="card">
       <div class="big">目前 ${cups} 杯　共 $${total}</div>
-      ${os.length ? '' : '<div class="muted" style="margin-top:6px">還沒有人點，點上面的飲料開始吧！</div>'}
+      ${os.length ? '' : '<div class="muted" style="margin-top:6px">還沒有人點，到「點餐」選飲料吧！</div>'}
       <table>${os.map(o => `<tr class="${myOids.includes(o.oid)?'mine':''}">
         <td><b>${esc(o.who)}</b><br>${esc(o.name)} ×${o.qty}<br><span class="muted">${esc(spec(o))}${o.note ? '｜' + esc(o.note) : ''}</span></td>
         <td class="r">$${o.sub}<br>
@@ -260,20 +294,26 @@ function renderOrders() {
 function summaryText() {
   const os = GROUP.orders;
   const tally = {};
-  os.forEach(o => { const k = o.name + ' ' + spec(o) + (o.note ? '（' + o.note + '）' : ''); tally[k] = (tally[k] || 0) + o.qty; });
+  os.forEach(o => {
+    const k = o.name + ' ' + spec(o) + (o.note ? '（' + o.note + '）' : '');
+    tally[k] = tally[k] || { n: 0, who: [] };
+    tally[k].n += o.qty;
+    tally[k].who.push(o.who + (o.qty > 1 ? '×' + o.qty : ''));
+  });
   const per = {};
-  os.forEach(o => per[o.who] = (per[o.who] || 0) + o.sub);
+  os.forEach(o => { per[o.who] = per[o.who] || { sum: 0, list: [] }; per[o.who].sum += o.sub;
+    per[o.who].list.push(o.name + ' ' + spec(o) + (o.qty > 1 ? ' ×' + o.qty : '') + (o.note ? '（' + o.note + '）' : '')); });
   const total = os.reduce((a, o) => a + o.sub, 0), cups = os.reduce((a, o) => a + o.qty, 0);
   return `🧋【${GROUP.shop}】揪團彙整（團號 ${GROUP.id}）\n` +
-    Object.entries(tally).map(([k, n]) => `・${k} ×${n}`).join('\n') +
-    `\n共 ${cups} 杯　$${total}\n\n💰 每人應付\n` +
-    Object.entries(per).map(([w, s]) => `${w} $${s}`).join('\n');
+    Object.entries(tally).map(([k, t]) => `・${k} ×${t.n}（${t.who.join('、')}）`).join('\n') +
+    `\n共 ${cups} 杯　$${total}\n\n💰 每人明細\n` +
+    Object.entries(per).map(([w, p]) => `${w} $${p.sum}：${p.list.join('；')}`).join('\n');
 }
 function openLine(text) {
   location.href = 'https://line.me/R/share?text=' + encodeURIComponent(text);
 }
 function shareLink() {
-  const url = location.origin + location.pathname + '?g=' + GID;
+  const url = location.origin + location.pathname + '?g=' + GID + '&s=' + encodeURIComponent(GROUP.shop);
   openLine(`🧋 ${GROUP.owner} 開團點【${GROUP.shop}】！\n截止：${fmtTime(GROUP.deadline) || '未設定'}\n點這裡點餐 👉 ${url}`);
 }
 async function shareSummary() {
