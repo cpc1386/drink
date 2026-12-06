@@ -134,8 +134,7 @@ async function doCreate() {
 async function pageGroup() {
   const shop = params.get('s');
   const cached = shop && JSON.parse(localStorage.getItem('menu_' + shop) || 'null');
-  const gP = get({ action: 'group', id: GID });                 // 團資料、菜單同時抓
-  const mP = shop ? get({ action: 'menu', shop }) : null;
+  const iP = get({ action: 'init', id: GID });                  // 一次拿團資料＋菜單
   if (cached) {                                                  // 有快取：菜單立刻顯示
     MENU = cached;
     GROUP = { id: GID, shop, owner: '…', deadline: '', status: '開團中', orders: [] };
@@ -145,24 +144,31 @@ async function pageGroup() {
   } else {
     $('app').innerHTML = '<div class="card muted" style="text-align:center">🧋 菜單載入中…</div>';
   }
-  const g = await gP;
+  const init = await iP;
+  const g = init.group || { error: init.error || '讀取失敗' };
   if (g.error) return $('app').innerHTML = `<div class="card">${esc(g.error)}<br><br><a href="${location.pathname}">回首頁開新團</a></div>`;
   GROUP = g;
-  const m = mP ? await mP : await get({ action: 'menu', shop: g.shop });
+  const m = init.menu || { error: '讀取菜單失敗' };
   if (!m.error) { MENU = m; try { localStorage.setItem('menu_' + g.shop, JSON.stringify(m)); } catch (e) {} }
   else if (!MENU) return $('app').innerHTML = `<div class="card">${esc(m.error)}</div>`;
   $('title').textContent = '🧋 ' + g.shop;
   if ($('sheet').style.display !== 'block') renderGroup(); else { renderHeader(); renderOrders(); }
   timer = setInterval(refresh, 15000);
 }
-async function refresh() {
-  const g = await get({ action: 'group', id: GID });
-  if (g.error) return;
+let BUSY = 0;                         // 送出中的筆數；送出中不覆蓋畫面
+function applyGroup(g) {
+  if (!g || g.error) return;
   const wasOpen = GROUP.status === '開團中';
   GROUP = g; renderHeader();
   if (wasOpen && g.status !== '開團中') return renderGroup();
   renderOrders();
   const b = $('vtOrders'); if (b) b.textContent = `📋 訂單（${g.orders.reduce((a, o) => a + o.qty, 0)} 杯）`;
+}
+async function refresh() {
+  if (BUSY) return;
+  const g = await get({ action: 'group', id: GID });
+  if (BUSY) return;
+  applyGroup(g);
 }
 function isOwner() { return localStorage.getItem('owner_' + GID) === '1'; }
 function renderHeader() {
@@ -235,18 +241,36 @@ function setPick(key, j) {
 function toggleTop(j) { const n = MENU.toppings[j].name; const a = pick.tops; a.includes(n) ? a.splice(a.indexOf(n), 1) : a.push(n); drawSheet(); }
 function closeSheet() { $('mask').style.display = 'none'; $('sheet').style.display = 'none'; }
 async function addOrder() {
-  $('add').disabled = true; $('add').textContent = '送出中…';
-  const r = await post({ action: 'addOrder', id: GID, who: myName, name: pick.it.name, size: pick.size,
-    sugar: pick.sugar, ice: pick.ice, toppings: pick.tops, qty: pick.qty, note: pick.note || '' });
-  if (r.error) { toast(r.error); $('add').disabled = false; return drawSheet(); }
-  myOids.push(r.oid); localStorage.setItem('drinkOids', JSON.stringify(myOids));
-  closeSheet(); toast('已加入 ✔，可到「訂單」查看'); refresh();
+  const p = pick, tmp = 'tmp' + Date.now();
+  let unit = p.it.price[p.size] || 0;
+  p.tops.forEach(t => { const tp = MENU.toppings.find(x => x.name === t); if (tp) unit += tp.price; });
+  const o = { oid: tmp, who: myName, name: p.it.name, size: p.size, sugar: p.sugar, ice: p.ice,
+    top: p.tops.join('+'), qty: p.qty, price: unit, sub: unit * p.qty, note: p.note || '', paid: false, pending: true };
+  GROUP.orders.push(o); myOids.push(tmp);          // 先顯示，背景再送出
+  closeSheet(); toast('已加入 ✔'); applyGroup(GROUP);
+  BUSY++;
+  try {
+    const r = await post({ action: 'addOrder', id: GID, who: myName, name: p.it.name, size: p.size,
+      sugar: p.sugar, ice: p.ice, toppings: p.tops, qty: p.qty, note: p.note || '' });
+    BUSY--;
+    myOids = myOids.filter(x => x !== tmp);
+    if (r.error) { GROUP.orders = GROUP.orders.filter(x => x.oid !== tmp); applyGroup(GROUP); return toast('送出失敗：' + r.error); }
+    myOids.push(r.oid); localStorage.setItem('drinkOids', JSON.stringify(myOids));
+    if (!BUSY) applyGroup(r.group);
+  } catch (e) {
+    BUSY--; GROUP.orders = GROUP.orders.filter(x => x.oid !== tmp); applyGroup(GROUP);
+    toast('網路不穩，送出失敗，請再點一次');
+  }
 }
 async function delOrder(oid) {
   if (!confirmDel(oid)) return;
-  const r = await post({ action: 'deleteOrder', oid });
-  if (r.error) return toast(r.error);
-  toast('已刪除'); refresh();
+  const keep = GROUP.orders;
+  GROUP.orders = keep.filter(o => o.oid !== oid); applyGroup(GROUP); toast('已刪除');
+  BUSY++;
+  const r = await post({ action: 'deleteOrder', oid, id: GID }).catch(() => ({ error: '網路不穩' }));
+  BUSY--;
+  if (r.error) { GROUP.orders = keep; applyGroup(GROUP); return toast('刪除失敗：' + r.error); }
+  if (!BUSY) applyGroup(r.group);
 }
 let delArm = null;
 function confirmDel(oid) {           // 按兩次才刪，避免誤刪（不用彈出視窗）
@@ -255,11 +279,18 @@ function confirmDel(oid) {           // 按兩次才刪，避免誤刪（不用�
 }
 async function togglePaid(oid, v) {
   if (!isOwner()) return toast('只有發起人可以標記付款');
-  await post({ action: 'setPaid', oid, paid: v }); refresh();
+  const o = GROUP.orders.find(x => x.oid === oid); if (o) { o.paid = v; applyGroup(GROUP); }
+  BUSY++;
+  const r = await post({ action: 'setPaid', oid, paid: v, id: GID }).catch(() => ({ error: '網路不穩' }));
+  BUSY--;
+  if (r.error) { if (o) o.paid = !v; applyGroup(GROUP); return toast('更新失敗'); }
+  if (!BUSY) applyGroup(r.group);
 }
 async function closeGroup() {
   if (delArm !== 'close') { delArm = 'close'; toast('再按一次確認截止'); setTimeout(() => delArm = null, 3000); return; }
-  await post({ action: 'closeGroup', id: GID }); GROUP.status = '已截止'; renderGroup();
+  GROUP.status = '已截止'; renderGroup();
+  const r = await post({ action: 'closeGroup', id: GID }).catch(() => ({ error: 1 }));
+  if (r.error) { GROUP.status = '開團中'; renderGroup(); return toast('截止失敗，請再按一次'); }
 }
 
 function spec(o) { return [o.size, o.sugar, o.ice].filter(Boolean).join(' ') + (o.top ? ' +' + o.top : ''); }
@@ -278,9 +309,9 @@ function renderOrders() {
       ${os.length ? '' : '<div class="muted" style="margin-top:6px">還沒有人點，到「點餐」選飲料吧！</div>'}
       <table>${os.map(o => `<tr class="${myOids.includes(o.oid)?'mine':''}">
         <td><b>${esc(o.who)}</b><br>${esc(o.name)} ×${o.qty}<br><span class="muted">${esc(spec(o))}${o.note ? '｜' + esc(o.note) : ''}</span></td>
-        <td class="r">$${o.sub}<br>
+        <td class="r">$${o.sub}<br>${o.pending ? '<span class="muted">送出中…</span>' : `
           <button class="paid ${o.paid?'on':''}" onclick="togglePaid('${o.oid}',${!o.paid})">${o.paid?'已付':'未付'}</button>
-          ${(myOids.includes(o.oid) || isOwner()) && GROUP.status === '開團中' ? `<br><button class="x" onclick="delOrder('${o.oid}')">刪除</button>` : ''}
+          ${(myOids.includes(o.oid) || isOwner()) && GROUP.status === '開團中' ? `<br><button class="x" onclick="delOrder('${o.oid}')">刪除</button>` : ''}`}
         </td></tr>`).join('')}</table>
     </div>
     ${os.length ? `<div class="card"><div class="big" style="margin-bottom:8px">給店員看</div>
